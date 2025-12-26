@@ -26,8 +26,8 @@ from tensordict import TensorDict
 
 from verl.protocol import DataProto
 from verl.single_controller.ray.base import RayResourcePool
-from verl.trainer.ppo.reward import get_custom_reward_fn
 from verl.utils import hf_tokenizer
+from verl.utils.custom_reward_fn import get_custom_reward_fn
 from verl.utils.fs import copy_to_local
 
 from .reward_loop import get_reward_loop_manager_cls
