@@ -242,10 +242,27 @@ class SearchTool(BaseTool):
         timeout = self.timeout
         query_list_from_params = parameters.get("query_list")
 
+        # Robust handling for single string query
+        if isinstance(query_list_from_params, str):
+            query_list_from_params = [query_list_from_params]
+
         if not query_list_from_params or not isinstance(query_list_from_params, list):
-            error_msg = "Error: 'query_list' is missing, empty, or not a list in parameters."
-            logger.error(f"[SearchTool] {error_msg} Received parameters: {parameters}")
-            return ToolResponse(text=json.dumps({"result": error_msg})), 0.0, {}
+            # Try to find any list or string in values if query_list is missing
+            found = False
+            for v in parameters.values():
+                if isinstance(v, list):
+                    query_list_from_params = v
+                    found = True
+                    break
+                if isinstance(v, str):
+                    query_list_from_params = [v]
+                    found = True
+                    break
+
+            if not found:
+                error_msg = "Error: 'query_list' is missing, empty, or not a list in parameters."
+                logger.error(f"[SearchTool] {error_msg} Received parameters: {parameters}")
+                return ToolResponse(text=json.dumps({"result": error_msg})), 0.0, {}
 
         # Execute search using Ray execution pool
         try:

@@ -1,4 +1,3 @@
-
 **/*.pt
 **/checkpoints
 **/wget-log
@@ -128,4 +127,6 @@ ENV/
 logs
 log
 outputs
-.history
+
+# python wheels
+*.whl

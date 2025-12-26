@@ -35,3 +35,11 @@ try:
     __all__.append("RateLimitedRewardLoopManager")
 except ImportError:
     pass  # Optional dependency, may not be available
+
+try:
+    from verl.experimental.reward.reward_loop.naive_process import NaiveProcessRewardManager  # noqa: F401
+
+    __all__.append("NaiveProcessRewardManager")
+except ImportError:
+    pass
+

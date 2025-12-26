@@ -221,6 +221,16 @@ def compute_data_metrics(batch: DataProto, use_critic: bool = True) -> dict[str,
         metrics["tool_call_counts/max"] = tool_call_counts.max()
         metrics["tool_call_counts/mean"] = tool_call_counts.mean()
 
+    # Log specific custom metrics if available
+    for key in ["f1", "em", "subem"]:
+        if key in batch.non_tensor_batch:
+            val = batch.non_tensor_batch[key]
+            # Ensure it's numerical
+            if isinstance(val, np.ndarray) and np.issubdtype(val.dtype, np.number):
+                metrics[f"val/{key}/mean"] = val.mean()
+                metrics[f"val/{key}/max"] = val.max()
+                metrics[f"val/{key}/min"] = val.min()
+
     return metrics
 
 

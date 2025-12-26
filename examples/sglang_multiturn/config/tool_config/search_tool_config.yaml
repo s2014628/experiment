@@ -1,23 +1,47 @@
 tools:
   - class_name: verl.tools.search_tool.SearchTool
-    config:
-      retrieval_service_url: http://127.0.0.1:8000/retrieve
-      num_workers: 120
-      rate_limit: 120
-      timeout: 30
-      type: native
     tool_schema:
       type: function
       function:
         name: search
-        description: Searches the web for relevant information based on the given query.
+        description: Searches for relevant information based on queries.
         parameters:
           type: object
           properties:
             query_list:
               type: array
-              item:
+              items:
                 type: string
-              description: A list of fully-formed semantic queries. The tool will return search results for each query.
-          required: 
+              description: List of search queries
+          required:
             - query_list
+    config:
+      type: native
+      retrieval_service_url: http://127.0.0.1:8000/retrieve
+      num_workers: 120
+      rate_limit: 120
+      timeout: 30
+# ✅ [新增] 专门针对 Qwen-3B 的强力 System Prompt
+system_prompt: |
+  You are a helpful assistant with access to a search engine. 
+  When you need more information to answer a question, you should use the search tool.
+  
+  IMPORTANT: You must output the tool call in strict JSON format within the tool_call tags.
+  Do not add any comments or extra text inside the JSON.
+  Use double quotes for all keys and string values.
+
+  Format:
+  <tool_call>
+  {"name": "search", "arguments": {"query_list": ["your query 1", "your query 2"]}}
+  </tool_call>
+
+  Examples:
+  User: Who is the CEO of OpenAI?
+  Assistant: <tool_call>
+  {"name": "search", "arguments": {"query_list": ["OpenAI CEO current"]}}
+  </tool_call>
+  
+  User: What is the weather in Tokyo and Paris?
+  Assistant: <tool_call>
+  {"name": "search", "arguments": {"query_list": ["Tokyo weather forecast", "Paris weather forecast"]}}
+  </tool_call>

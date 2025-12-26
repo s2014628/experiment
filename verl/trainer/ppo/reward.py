@@ -38,7 +38,8 @@ if TYPE_CHECKING:
 else:
     try:
         from verl.experimental.reward.reward_loop.base import RewardLoopManagerBase
-    except ImportError:
+    except ImportError as e:
+        print(f"[DEBUG] Failed to import RewardLoopManagerBase: {e}")
         RewardLoopManagerBase = None  # type: ignore[assignment,misc]
 
 
@@ -177,6 +178,12 @@ def load_reward_manager(
     # Instantiate and return the reward manager with the specified parameters
     # RewardLoopManagerBase subclasses (like RateLimitedRewardLoopManager) don't accept num_examine
     # while AbstractRewardManager subclasses (like NaiveRewardManager) do
+    
+    print(f"[DEBUG] reward_manager_cls: {reward_manager_cls}")
+    print(f"[DEBUG] RewardLoopManagerBase: {RewardLoopManagerBase}")
+    if RewardLoopManagerBase is not None:
+        print(f"[DEBUG] issubclass: {issubclass(reward_manager_cls, RewardLoopManagerBase)}")
+
     if RewardLoopManagerBase is not None and issubclass(reward_manager_cls, RewardLoopManagerBase):
         # RewardLoopManagerBase-based managers use a different signature
         return reward_manager_cls(

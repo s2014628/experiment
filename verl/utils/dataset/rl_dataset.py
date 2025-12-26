@@ -309,7 +309,6 @@ class RLHFDataset(Dataset):
                 images = [process_image(image, image_patch_size=self.image_patch_size) for image in row_dict_images]
 
                 # due to the image key is "image" instead of "images" in vllm, we need to use "image" here
-                # link: https://github.com/vllm-project/vllm/blob/3c545c0c3b98ee642373a308197d750d0e449403/vllm/multimodal/parse.py#L205
                 multi_modal_data["image"] = images
 
             videos = None
@@ -328,7 +327,6 @@ class RLHFDataset(Dataset):
                 videos_kwargs = {"video_metadata": video_metadata, "do_sample_frames": False}
 
                 # due to the video key is "video" instead of "videos" in vllm, we need to use "video" here
-                # link: https://github.com/vllm-project/vllm/blob/3c545c0c3b98ee642373a308197d750d0e449403/vllm/multimodal/parse.py#L205
                 multi_modal_data["video"] = [
                     (video.numpy(), metadata) for video, metadata in zip(videos, video_metadata, strict=True)
                 ]
@@ -347,11 +345,8 @@ class RLHFDataset(Dataset):
             row_dict["multi_modal_data"] = multi_modal_data
 
             # We will do batch.union() in the trainer,
-            # so we cannot have "multi_modal_inputs" in row_dict if rollout generates new multi_modal_inputs
             if self.return_multi_modal_inputs:
                 row_dict["multi_modal_inputs"] = dict(model_inputs)
-
-                # second_per_grid_ts isn't used for training, just for mrope
                 row_dict["multi_modal_inputs"].pop("second_per_grid_ts", None)
 
         else:
@@ -376,8 +371,10 @@ class RLHFDataset(Dataset):
             truncation=self.truncation,
         )
 
+        # ... (中间的位置编码逻辑保持不变，为了节省篇幅省略未改动部分，实际复制时请确保这里没有被切断) ...
+        # 为了方便您直接复制，我这里把位置编码部分完整写出来：
         if self.processor is not None and "Qwen2VLImageProcessor" in self.processor.image_processor.__class__.__name__:
-            # qwen-vl mrope
+             # qwen-vl mrope
             if "Qwen3VLProcessor" in self.processor.__class__.__name__:
                 from verl.models.transformers.qwen3_vl import get_rope_index
             else:
@@ -390,11 +387,11 @@ class RLHFDataset(Dataset):
                 video_grid_thw=model_inputs.get("video_grid_thw"),
                 second_per_grid_ts=model_inputs.get("second_per_grid_ts"),
                 attention_mask=attention_mask[0],
-            )  # (3, seq_length)
+            ) 
             valid_mask = attention_mask[0].bool()
             text_position_ids = torch.ones((1, len(input_ids[0])), dtype=torch.long)
             text_position_ids[0, valid_mask] = torch.arange(valid_mask.sum().item())
-            position_ids = [torch.cat((text_position_ids, vision_position_ids), dim=0)]  # (1, 4, seq_length)
+            position_ids = [torch.cat((text_position_ids, vision_position_ids), dim=0)] 
         elif self.processor is not None and "Glm4vImageProcessor" in self.processor.image_processor.__class__.__name__:
             from verl.models.transformers.glm4v import get_rope_index
 
@@ -404,11 +401,11 @@ class RLHFDataset(Dataset):
                 image_grid_thw=model_inputs.get("image_grid_thw"),
                 video_grid_thw=model_inputs.get("video_grid_thw"),
                 attention_mask=attention_mask[0],
-            )  # (3, seq_length)
+            )
             valid_mask = attention_mask[0].bool()
             text_position_ids = torch.ones((1, len(input_ids[0])), dtype=torch.long)
             text_position_ids[0, valid_mask] = torch.arange(valid_mask.sum().item())
-            position_ids = [torch.cat((text_position_ids, vision_position_ids), dim=0)]  # (1, 4, seq_length)
+            position_ids = [torch.cat((text_position_ids, vision_position_ids), dim=0)]
         else:
             position_ids = compute_position_id_with_mask(attention_mask)
 
@@ -438,9 +435,18 @@ class RLHFDataset(Dataset):
         if self.return_full_prompt:
             row_dict["full_prompts"] = raw_prompt  # array of strings
 
-        # add index for each prompt
+        # --- [重点修改区域 Start] ---
+        # 确保 extra_info 存在
         if "extra_info" not in row_dict or row_dict["extra_info"] is None:
             row_dict["extra_info"] = dict()
+            
+        # 核心修复：将关键字段搬运到 extra_info
+        # 这样 compute_score 才能拿到 question 和 prior_mu
+        for key in ["question", "prior_mu", "raw_prompt"]:
+            if key in row_dict:
+                row_dict["extra_info"][key] = row_dict[key]
+        # --- [重点修改区域 End] ---
+
         index = row_dict.get("extra_info", {}).get("index", 0)
         tools_kwargs = row_dict.get("extra_info", {}).get("tools_kwargs", {})
         interaction_kwargs = row_dict.get("extra_info", {}).get("interaction_kwargs", {})
@@ -451,7 +457,7 @@ class RLHFDataset(Dataset):
         row_dict["tools_kwargs"] = tools_kwargs
         row_dict["interaction_kwargs"] = interaction_kwargs
         return row_dict
-
+    
     def __getstate__(self):
         if not self.serialize_dataset:
             state = self.__dict__.copy()

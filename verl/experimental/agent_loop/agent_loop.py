@@ -625,23 +625,66 @@ class AgentLoopWorkerBase:
             batch_size=len(inputs),
         )
 
-        scores = [input.reward_score for input in inputs]
+        scores = [input_item.reward_score for input_item in inputs]
+
+        use_last_token_only = False
+
         if all(score is not None for score in scores):
+            batch_size, resp_len = response_mask.shape
+
+            # 1) 在循环外初始化 rm_scores（只初始化一次）
+            rm_scores = torch.zeros_like(response_mask, dtype=torch.float32)
+
+            # 2) 在循环外一次性应用 outcome reward（向量化操作）
             prompt_length = prompt_ids.size(1)
             response_length = attention_mask[:, prompt_length:].sum(dim=1) - 1
-            rm_scores = torch.zeros_like(response_mask, dtype=torch.float32)
-            rm_scores[torch.arange(response_mask.size(0)), response_length] = torch.tensor(scores, dtype=torch.float32)
+            # 防止越界（如果 response 为空，response_length 可能是 -1）
+            response_length = response_length.clamp(min=0, max=resp_len - 1)
+            # 确保 scores tensor 在正确的设备上
+            scores_tensor = torch.as_tensor(scores, device=rm_scores.device, dtype=torch.float32)
+            rm_scores[torch.arange(batch_size, device=rm_scores.device), response_length] = scores_tensor
+
+            # 3) 循环只处理 process reward
+            for i, input_item in enumerate(inputs):
+                reward_extra_info = input_item.extra_fields.get("reward_extra_info", {})
+                process_reward = reward_extra_info.get("process_reward", [])
+                if process_reward:
+                    if isinstance(process_reward, str):
+                        import json
+                        try:
+                            process_reward = json.loads(process_reward)
+                        except:
+                            process_reward = []
+                    if isinstance(process_reward, dict):
+                        process_reward = [process_reward]
+                    for pr_slice in process_reward:
+                        from_idx = pr_slice.get("from_idx", 0)
+                        to_idx = pr_slice.get("to_idx", from_idx)
+                        score_value = float(pr_slice.get("score_value", 0.0))
+                        # 防止越界
+                        from_idx = min(max(from_idx, 0), rm_scores.size(1) - 1)
+                        to_idx = min(max(to_idx, 0), rm_scores.size(1) - 1)
+                        span_len = max(1, to_idx - from_idx + 1)
+                        if not use_last_token_only:
+                            per_token = score_value / span_len
+                            rm_scores[i, from_idx:to_idx + 1] += per_token
+                        else:
+                            rm_scores[i, to_idx] += score_value
+
+            # 4) 在循环外设置 batch["rm_scores"]（只设置一次）
             batch["rm_scores"] = rm_scores
 
-        non_tensor_batch = {
-            "__num_turns__": np.array([input.num_turns for input in inputs], dtype=np.int32),
-        }
-
+        non_tensor_batch = {"__num_turns__": np.array([input.num_turns for input in inputs], dtype=np.int32)}
         # add reward_extra_info to non_tensor_batch
         reward_extra_infos = [input.extra_fields.get("reward_extra_info", {}) for input in inputs]
         reward_extra_keys = list(reward_extra_infos[0].keys())
         for key in reward_extra_keys:
-            non_tensor_batch[key] = np.array([info[key] for info in reward_extra_infos])
+            # non_tensor_batch[key] = np.array([info[key] for info in reward_extra_infos])
+            val = np.array([info[key] for info in reward_extra_infos], dtype=object)
+            # Flatten (N, 1) to (N,) if needed, to be compatible with potential (N,) from other sources
+            if val.ndim == 2 and val.shape[1] == 1:
+                val = val.squeeze(axis=1)
+            non_tensor_batch[key] = val
 
         # Add multi_modal_inputs to non_tensor_batch if any samples have them
         multi_modal_inputs_list = [input.multi_modal_inputs for input in inputs]
