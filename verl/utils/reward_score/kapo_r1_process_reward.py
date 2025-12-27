@@ -169,14 +169,24 @@ def _parse_search_result(content):
 # =============================================================================
 
 def compute_score(data_source, solution_str, ground_truth, extra_info=None, **kwargs):
+    """
+    [优化版] Process Reward 计算函数
+    
+    优化点:
+    1. 移除 RetrievalQualityEvaluator 的 LLM 调用，改用简单规则判断检索质量
+    2. 只对最后一个 summary 进行 LLM 四象限评估，大幅减少 LLM 调用次数
+    
+    预期效果: LLM 调用次数从 3N 降至 1 (N = 搜索轮数)
+    """
     extra_info = extra_info or {}
     
     from verl.utils.reward_score.search_r1_like_qa_em import compute_score as compute_outcome
     from verl.utils.reward_score.summary_quality_score import SummaryQuadrantEvaluator
-    from verl.utils.reward_score.search_quality_score import RetrievalQualityEvaluator
+    # 不再需要 RetrievalQualityEvaluator
+    # from verl.utils.reward_score.search_quality_score import RetrievalQualityEvaluator
 
     eval_llm = _get_evaluator_llm()
-    rag_eval = RetrievalQualityEvaluator(eval_llm) if eval_llm else None
+    # 只初始化 SummaryQuadrantEvaluator，不再需要 rag_eval
     sum_eval = SummaryQuadrantEvaluator(eval_llm) if eval_llm else None
     
     tokenizer = kwargs.get('tokenizer')
@@ -203,8 +213,13 @@ def compute_score(data_source, solution_str, ground_truth, extra_info=None, **kw
     current_retrieval_score = 0.0
     current_contexts = []
     
+    # 用于收集所有 summary 的候选列表，最后只评估最后一个
+    summary_candidates = []
+    
     THRES_RET = 0.5
     THRES_KNOW = 0.6
+    # 检索质量的简单规则阈值 (字符数)
+    MIN_CONTEXT_LENGTH = 100
     prior_mu = extra_info.get("prior_mu", 0.5)
 
     if tokenizer is not None and input_ids is not None:
@@ -227,13 +242,12 @@ def compute_score(data_source, solution_str, ground_truth, extra_info=None, **kw
                     current_retrieval_score = 0.0
                     current_contexts = []
                     
-                    # ✅ [修改点] 使用宽容解析器验证 JSON
+                    # 使用宽容解析器验证 JSON
                     parsed_args = loose_json_parse(content)
                     
                     if parsed_args:
                         # 格式虽然可能不标准，但能解析，给奖励！
                         score_val = 0.1
-                        # print(f"[JSON Pass] {content[:30]}...")
                     else:
                         # 彻底无法解析，不给分 (迫使模型改进)
                         score_val = 0.0
@@ -243,88 +257,111 @@ def compute_score(data_source, solution_str, ground_truth, extra_info=None, **kw
                         "from_idx": s_idx, "to_idx": e_idx, "score_value": score_val, "token_type": "search"
                     })
 
-                # 2. Tool Response (搜索结果)
+                # 2. Tool Response (搜索结果) - [优化] 使用简单规则替代 LLM 评估
                 elif tag == 'tool_response':
-                    if rag_eval and question:
-                        try:
-                            # A. 提取真实文本 (使用升级后的解析器)
-                            actual_text = _parse_search_result(content)
-                            
-                            # B. 评估
-                            val = rag_eval.evaluate_retrieval(
-                                user_input=question, 
-                                retrieved_contexts=[actual_text]
-                            )
-                            score = float(val) if val is not None else 0.0
-                            if math.isnan(score): score = 0.0
-                            
-                            # C. [累计逻辑] 更新最高分
-                            current_retrieval_score = max(current_retrieval_score, score)
-                            current_contexts.append(actual_text)
-                            
-                            print(f"[ProcessReward] ToolResp: Score={score:.2f} | Max={current_retrieval_score:.2f}")
-                            
-                        except Exception as e:
-                            print(f"[ToolResp Error] Eval failed: {e}")
-                    else:
-                        # 诊断日志
-                        if not rag_eval:
-                            print(f"[CRITICAL] rag_eval is None! Check EVAL_LLM_API_KEY.")
-                        if not question:
-                            print(f"[CRITICAL] Question is empty! Check extraction logic.")
+                    try:
+                        # A. 提取真实文本
+                        actual_text = _parse_search_result(content)
+                        
+                        # B. [优化] 简单规则判断检索质量，不再调用 LLM
+                        # 规则: 如果返回内容长度超过阈值，认为检索有效
+                        if actual_text and len(actual_text.strip()) > MIN_CONTEXT_LENGTH:
+                            score = 0.7  # 有效内容
+                        elif actual_text and len(actual_text.strip()) > 20:
+                            score = 0.4  # 部分有效
+                        else:
+                            score = 0.1  # 内容太少
+                        
+                        # C. 更新最高分
+                        current_retrieval_score = max(current_retrieval_score, score)
+                        current_contexts.append(actual_text)
+                        
+                        print(f"[ProcessReward] ToolResp: Score={score:.2f} (heuristic) | Max={current_retrieval_score:.2f}")
+                        
+                    except Exception as e:
+                        print(f"[ToolResp Error] Parse failed: {e}")
 
-                # 3. Summary (总结与推理 - KBPR逻辑)
+                # 3. Summary - [优化] 先收集，最后只评估最后一个
                 elif tag == 'summary':
-                    final_score = 0.0
-                    reason = "EvalFailed"
-                    
-                    if sum_eval:
-                        try:
-                            quad = sum_eval.evaluate_summary_quadrant(
-                                user_input=question, 
-                                retrieved_contexts=current_contexts, 
-                                summary=content
-                            )
-                            
-                            # 决策矩阵
-                            is_ret_good = current_retrieval_score >= THRES_RET
-                            is_know_good = prior_mu >= THRES_KNOW
-                            
-                            reason_prefix = f"Ret:{current_retrieval_score:.2f} Int:{prior_mu:.2f} Q:{quad}"
-                            
-                            # === 四象限逻辑 ===
-                            if is_ret_good: # High Ret
-                                if quad <= 2: 
+                    # 收集 summary 候选，包含当前状态的快照
+                    summary_candidates.append({
+                        "s_idx": s_idx,
+                        "e_idx": e_idx,
+                        "content": content,
+                        "contexts": current_contexts.copy(),
+                        "retrieval_score": current_retrieval_score
+                    })
+
+            # === [优化] 只对最后一个 summary 进行 LLM 四象限评估 ===
+            if summary_candidates:
+                # 对所有非最后的 summary，给一个基础分数 (不调用 LLM)
+                for i, candidate in enumerate(summary_candidates[:-1]):
+                    # 中间 summary 只给格式分，不调用 LLM
+                    base_score = 0.1 if candidate["contexts"] else 0.0
+                    process_scores.append({
+                        "from_idx": candidate["s_idx"], 
+                        "to_idx": candidate["e_idx"], 
+                        "score_value": base_score, 
+                        "token_type": "summary", 
+                        "reason": f"Intermediate summary (no LLM eval)"
+                    })
+                    print(f"[ProcessReward] Summary[{i}]: Score={base_score:.4f} | Intermediate (skipped LLM)")
+                
+                # 只对最后一个 summary 调用 LLM 评估
+                last_summary = summary_candidates[-1]
+                final_score = 0.0
+                reason = "EvalFailed"
+                
+                if sum_eval:
+                    try:
+                        quad = sum_eval.evaluate_summary_quadrant(
+                            user_input=question, 
+                            retrieved_contexts=last_summary["contexts"], 
+                            summary=last_summary["content"]
+                        )
+                        
+                        # 决策矩阵
+                        is_ret_good = last_summary["retrieval_score"] >= THRES_RET
+                        is_know_good = prior_mu >= THRES_KNOW
+                        
+                        reason_prefix = f"Ret:{last_summary['retrieval_score']:.2f} Int:{prior_mu:.2f} Q:{quad}"
+                        
+                        # === 四象限逻辑 ===
+                        if is_ret_good: # High Ret
+                            if quad <= 2: 
+                                final_score = 1.0 
+                                reason = f"{reason_prefix} -> Good(Integrated/Reliance) [+1.0]"
+                            else: 
+                                final_score = -0.5 
+                                reason = f"{reason_prefix} -> Bad(Ignored Good Doc) [-0.5]"
+                        else: # Low Ret
+                            if is_know_good: # High Int
+                                if quad == 3: 
                                     final_score = 1.0 
-                                    reason = f"{reason_prefix} -> Good(Integrated/Reliance) [+1.0]"
+                                    reason = f"{reason_prefix} -> Good(Internal Know) [+1.0]"
                                 else: 
                                     final_score = -0.5 
-                                    reason = f"{reason_prefix} -> Bad(Ignored Good Doc) [-0.5]"
-                            else: # Low Ret
-                                if is_know_good: # High Int
-                                    if quad == 3: 
-                                        final_score = 1.0 
-                                        reason = f"{reason_prefix} -> Good(Internal Know) [+1.0]"
-                                    else: 
-                                        final_score = -0.5 
-                                        reason = f"{reason_prefix} -> Bad(Expert Failed) [-0.5]"
-                                else: # Low Int
-                                    if quad == 4: 
-                                        final_score = 0.5 
-                                        reason = f"{reason_prefix} -> Good(Refusal) [+0.5]"
-                                    else: 
-                                        final_score = -1.0 
-                                        reason = f"{reason_prefix} -> Bad(Hallucination) [-1.0]"
-                                
-                        except Exception as e:
-                            print(f"[Summary Error] {e}")
-                            reason = f"Error: {e}"
+                                    reason = f"{reason_prefix} -> Bad(Expert Failed) [-0.5]"
+                            else: # Low Int
+                                if quad == 4: 
+                                    final_score = 0.5 
+                                    reason = f"{reason_prefix} -> Good(Refusal) [+0.5]"
+                                else: 
+                                    final_score = -1.0 
+                                    reason = f"{reason_prefix} -> Bad(Hallucination) [-1.0]"
+                            
+                    except Exception as e:
+                        print(f"[Summary Error] {e}")
+                        reason = f"Error: {e}"
 
-                    process_scores.append({
-                        "from_idx": s_idx, "to_idx": e_idx, "score_value": final_score, 
-                        "token_type": "summary", "reason": reason
-                    })
-                    print(f"[ProcessReward] Summary: Score={final_score:.4f} | {reason}")
+                process_scores.append({
+                    "from_idx": last_summary["s_idx"], 
+                    "to_idx": last_summary["e_idx"], 
+                    "score_value": final_score, 
+                    "token_type": "summary", 
+                    "reason": reason
+                })
+                print(f"[ProcessReward] Summary[LAST]: Score={final_score:.4f} | {reason}")
 
         except Exception as e:
             print(f"[Fatal Parse Error] {e}")
